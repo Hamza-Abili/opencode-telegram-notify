@@ -23,7 +23,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AppContext, FormChoice, PendingForm } from "./context.ts";
-import { isSettledError, logReplyError, replyPermission, replyQuestion } from "./context.ts";
+import {
+  isInvalidAnswerError,
+  isSettledError,
+  logReplyError,
+  replyPermission,
+  replyQuestion,
+} from "./context.ts";
 import { escapeHtml, truncateHtml } from "./format.ts";
 import { decisionLabel, t } from "./i18n/index.ts";
 import { openPollerLock } from "./lock.ts";
@@ -392,7 +398,14 @@ async function answerForm(
     await reportOutcome(ctx, messageId, callbackId, text);
   } catch (error) {
     logReplyError(ctx, "question reply", error);
-    if (isSettledError(error)) {
+    if (isInvalidAnswerError(error)) {
+      // The form is still pending, but the host rejected this answer shape.
+      // Retrying the same tap can never succeed, so drop the buttons and
+      // point at the terminal instead of looping "tap again". Checked before
+      // the settled classifier: "Unknown form field" also contains "unknown form".
+      ctx.pendingForms.delete(messageId);
+      await reportOutcome(ctx, messageId, callbackId, t(lang, "answerNotTappable"));
+    } else if (isSettledError(error)) {
       ctx.pendingForms.delete(messageId);
       await reportOutcome(ctx, messageId, callbackId, t(lang, "answeredInTerminal"));
     } else {

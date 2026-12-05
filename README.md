@@ -60,17 +60,19 @@ a chat-with-your-agent relay, it never injects text into your sessions.
   toast appears on tap; on next OpenCode restart older buttons answer politely
   with "outdated" instead of dying silently.
 - ❓ **Questions** (v2 `form.*`) answered in chat: questions with one choice
-  field (2–5 options) arrive as tap buttons (answer via `session.form.reply`
-  when available, otherwise `question.reply`; skip via `session.form.cancel`
-  when available, otherwise `question.reject`). String fields send the selected
-  value and multiselect fields send a one-item array. Other question types stay
-  notify-only with the terminal pointer, and pending questions survive restarts
-  (`question.list` recovery). When the host exposes no reply surface (the
-  current OpenCode v2 plugin context through 2.2.5 exposes none for forms —
-  tracked upstream in
-  [anomalyco/opencode#51108](https://github.com/anomalyco/opencode/issues/51108)),
-  the message is notify-only with the terminal pointer instead of showing dead
-  buttons.
+  field (2–5 options) arrive as tap buttons on OpenCode **2.4.5+** (answer via
+  `session.form.reply`, skip via `session.form.cancel`; older hosts fall back to
+  `question.reply` / `question.reject`). String fields send the selected value
+  and multiselect fields send a one-item array. Forms that cannot be answered
+  with one tap stay notify-only with the terminal pointer: multiple fields,
+  more than five options, multiselect `minItems` above 1, and MCP elicitation
+  forms owned by the `"global"` sentinel (the host's form client only accepts
+  real `ses…` session IDs). After a plugin reload, pending questions in the
+  newest 50 sessions of the project are re-announced on 2.4.5+ via
+  `session.form.list` (older hosts use `question.list` when available); forms
+  live in the running server's memory, so a full server restart still ends
+  them. When the host exposes no reply surface at all, the message is
+  notify-only instead of showing dead buttons.
 - ✅ / ❌ / ⏹ **Lifecycle events** — completion (debounced so mid-run pauses
   don't spam), failure with error type, cancellation (silent). Completion
   messages include the session's cumulative **token and cost usage** when the
@@ -91,7 +93,7 @@ a chat-with-your-agent relay, it never injects text into your sessions.
 
 ## Requirements
 
-- OpenCode **v2** (tested on 2.4.4; the 2.0.x line is also supported) or **v1.18+**
+- OpenCode **v2** (tested on 2.4.5; the 2.0.x line is also supported) or **v1.18+**
   (the hooks-based `@opencode-ai/plugin` contract, e.g. the 1.18/1.19 line).
   v1 has no per-plugin options, so its configuration is environment-driven only.
 - A Telegram bot token (via [@BotFather] — takes one minute) and the chat id of
@@ -288,6 +290,11 @@ ignored — this is a notifier, not a chat relay.
 - Permission answers go through the supported surface
   `client.permission.reply({ sessionID, requestID, decision })`; a legacy
   `reply`-key shape is attempted (and logged) if the server rejects `decision`.
+- Question answers prefer `client.session.form.reply({ sessionID, formID,
+  answer })` (OpenCode 2.4.5+), falling back to the legacy global/scoped
+  `question.reply`; skips prefer `session.form.cancel`, then `question.reject`.
+  A host-rejected answer drops the buttons and points at the terminal instead
+  of retrying the same invalid tap.
 - Only events whose `location.directory` resolves to this OpenCode root are
   handled — a conversation in another project never triggers your bot.
 

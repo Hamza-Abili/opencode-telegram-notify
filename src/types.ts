@@ -80,10 +80,14 @@ export interface FormFieldOption {
 export interface FormField {
   key: string;
   title: string;
+  description?: string;
   type: FormFieldType;
   options?: FormFieldOption[];
   custom?: boolean;
   required?: boolean;
+  /** Multiselect bounds; a single tap can only ever submit one item. */
+  minItems?: number;
+  maxItems?: number;
 }
 
 /** data payload of `form.created` (opencode v2 question flow). */
@@ -193,8 +197,20 @@ export interface V2Client {
   permissionReplyField?: PermissionReplyField;
   session?: {
     get(input: { sessionID: string }): Promise<V2SessionInfo>;
+    /**
+     * Recent sessions for this root (opencode v2.4.5+). Restart recovery uses
+     * it to find sessions that still have pending forms.
+     */
+    list?(input?: {
+      limit?: number;
+      archived?: boolean;
+      directory?: string;
+    }): Promise<{ data?: V2SessionInfo[] } | V2SessionInfo[]>;
     /** Newer hosts expose the form API under `session.form`. */
     form?: {
+      list?(input: {
+        sessionID: string;
+      }): Promise<FormCreatedData["form"][] | { data?: FormCreatedData["form"][] }>;
       reply(input: { sessionID: string; formID: string; answer: FormAnswer }): Promise<unknown>;
       cancel?(input: { sessionID: string; formID: string; message?: string }): Promise<unknown>;
     };

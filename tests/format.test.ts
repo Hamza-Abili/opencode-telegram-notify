@@ -110,6 +110,32 @@ describe("formatQuestion", () => {
     expect(msg).toContain(t("en", "answerInTerminal"));
   });
 
+  test("renders the field description (the actual question text)", () => {
+    const msg = formatQuestion(
+      {
+        form: {
+          id: "frm_3",
+          sessionID: "ses_1",
+          title: "Deploy?",
+          fields: [
+            {
+              key: "q0",
+              title: "Environment",
+              description: "Which <env> should I use?",
+              type: "string",
+              options: [
+                { value: "stg", label: "Staging" },
+                { value: "prd", label: "Production" },
+              ],
+            },
+          ],
+        },
+      },
+      ctx
+    );
+    expect(msg).toContain("Which &lt;env&gt; should I use?");
+  });
+
   test("buttons mode swaps the terminal pointer for the tap pointer", () => {
     const msg = formatQuestion(
       {

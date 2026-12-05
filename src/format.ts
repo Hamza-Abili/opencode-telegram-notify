@@ -126,11 +126,18 @@ export function formatQuestion(
       .slice(0, 5)
       .map((o) => `  • ${escapeHtml(truncate(o.label ?? o.value, 60))}`)
       .join("\n");
+    const description =
+      typeof field.description === "string" && field.description !== ""
+        ? `<i>${escapeHtml(truncate(field.description, 300))}</i>`
+        : undefined;
     body.push(
       [
         `<b>${escapeHtml(truncate(field.title ?? field.key, 80))}</b>`,
+        description,
         options.length > 0 ? options : `<i>${escapeHtml(field.type)}</i>`,
-      ].join("\n")
+      ]
+        .filter((line): line is string => line !== undefined)
+        .join("\n")
     );
   }
   if (fields.length > 5) body.push(`<i>+${fields.length - 5}</i>`);

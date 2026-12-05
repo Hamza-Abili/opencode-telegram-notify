@@ -42,6 +42,9 @@ export interface PendingForm {
 /** Upper bound for the session caches; oldest entries are evicted first. */
 export const CACHE_MAX = 500;
 
+/** Recent sessions scanned once at startup for pending forms (v2 recovery). */
+export const RECOVERY_SESSION_LIMIT = 50;
+
 /** Drop oldest insertion-order entries so long-lived hosts stay bounded. */
 export function trimMap<K, V>(map: Map<K, V>, max = CACHE_MAX): void {
   while (map.size > max) {
@@ -176,6 +179,30 @@ export function isSettledError(error: unknown): boolean {
   return /already (answered|replied|resolved|settled)|not found|no pending|does not exist|unknown (request|permission|form)|\bsettled\b|expired/.test(
     message
   );
+}
+
+/**
+ * True when a form answer was rejected by the host's field validation. Unlike
+ * a settled form, the form is still pending: retrying the same tap can never
+ * succeed, so the message must point back to the terminal instead of offering
+ * the button again.
+ */
+export function isInvalidAnswerError(error: unknown): boolean {
+  const err = error as { name?: unknown; _tag?: unknown; message?: unknown } | undefined;
+  const kind = String(err?.name ?? err?._tag ?? "");
+  if (/InvalidAnswer/i.test(kind)) return true;
+  return /too few selections|too many selections|invalid option|does not match pattern|has invalid pattern|missing required form field|form field is too (short|long|small|large)|form field is not active|unknown form field|expected .* for form field/i.test(
+    String(err?.message ?? error)
+  );
+}
+
+/**
+ * The v2 form client only accepts real session IDs (`ses…`). MCP elicitation
+ * forms are owned by the `"global"` sentinel and cannot be answered through
+ * `session.form`, so they stay notify-only.
+ */
+export function isSessionOwnedID(sessionID: string): boolean {
+  return sessionID.startsWith("ses");
 }
 
 /** Check if any question reply surface is available on the client. */
@@ -337,23 +364,53 @@ export async function sessionInfo(
   }
 }
 
-/** List pending questions for the plugin root, or an empty array when unavailable. */
+/**
+ * List pending questions for restart recovery: the legacy global
+ * `question.list` when the host exposes it, plus pending v2 forms for recent
+ * sessions in this root. Returns bare form/question objects; the caller
+ * normalizes them with `toFormCreatedData`.
+ */
 export async function listPendingQuestions(ctx: AppContext): Promise<unknown[]> {
+  const out: unknown[] = [];
+
   const list = questionSurface(ctx)?.list;
-  if (!list) return [];
-  try {
-    const result = await list({ directory: ctx.root });
-    if (Array.isArray(result)) return result;
-    if (
-      result &&
-      typeof result === "object" &&
-      Array.isArray((result as { items?: unknown[] }).items)
-    ) {
-      return (result as { items: unknown[] }).items;
+  if (list) {
+    try {
+      const result = await list({ directory: ctx.root });
+      if (Array.isArray(result)) out.push(...result);
+      else if (Array.isArray((result as { items?: unknown[] } | undefined)?.items))
+        out.push(...(result as { items: unknown[] }).items);
+    } catch (error) {
+      ctx.logError(`question.list failed: ${String(error)}`);
     }
-    return [];
-  } catch (error) {
-    ctx.logError(`question.list failed: ${String(error)}`);
-    return [];
   }
+
+  // v2.4.5+: forms live in the Location's in-memory cache, so recovery scans
+  // recent sessions of this root and asks each one for pending forms.
+  const formList = ctx.client.session?.form?.list;
+  const sessionList = ctx.client.session?.list;
+  if (formList && sessionList) {
+    try {
+      const page = await sessionList({
+        limit: RECOVERY_SESSION_LIMIT,
+        archived: false,
+        directory: ctx.root,
+      });
+      const sessions = Array.isArray(page) ? page : Array.isArray(page?.data) ? page.data : [];
+      for (const session of sessions) {
+        if (typeof session?.id !== "string") continue;
+        try {
+          const forms = await formList({ sessionID: session.id });
+          if (Array.isArray(forms)) out.push(...forms);
+          else if (Array.isArray(forms?.data)) out.push(...forms.data);
+        } catch (error) {
+          ctx.logError(`session.form.list failed for ${session.id}: ${String(error)}`);
+        }
+      }
+    } catch (error) {
+      ctx.logError(`session.list failed: ${String(error)}`);
+    }
+  }
+
+  return out;
 }

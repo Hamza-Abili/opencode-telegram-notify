@@ -43,6 +43,7 @@ export const en = {
   permissionAnswerInTerminal:
     "⌨️ Answer in your terminal — tap-to-answer is unavailable for this notification.",
   replyFailedRetry: "Could not send the reply — tap again or answer in the terminal.",
+  answerNotTappable: "⌨️ This answer cannot be sent by tap — answer in the terminal.",
   answerWithButtons:
     "👆 Answer below — a single tap sends it to the agent. Nothing is ever auto-submitted.",
 

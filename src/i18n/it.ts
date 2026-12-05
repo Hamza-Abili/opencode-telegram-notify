@@ -39,6 +39,8 @@ export const it = {
   permissionAnswerInTerminal:
     "⌨️ Rispondi nel terminale — la risposta con tap non è disponibile per questa notifica.",
   replyFailedRetry: "Invio non riuscito — tocca di nuovo o rispondi nel terminale.",
+  answerNotTappable:
+    "⌨️ Questa risposta non può essere inviata con un tap — rispondi nel terminale.",
   answerWithButtons:
     "👆 Rispondi qui sotto — un tap lo invia all'agente. Niente viene mai inviato da solo.",
 

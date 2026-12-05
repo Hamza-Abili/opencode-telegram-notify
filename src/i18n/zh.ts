@@ -38,6 +38,7 @@ export const zh = {
   answerInTerminal: "⌨️ 请在终端中回答 — 此问题类型不支持点击回答。",
   permissionAnswerInTerminal: "⌨️ 请在终端中回答 — 此通知不支持点击回答。",
   replyFailedRetry: "发送回复失败 — 请重试点击或在终端中回答。",
+  answerNotTappable: "⌨️ 无法通过点击发送此回答 — 请在终端中回答。",
   answerWithButtons: "👆 在下方回答 — 单击即可发送给智能体，绝不会自动提交。",
 
   // 机器人命令

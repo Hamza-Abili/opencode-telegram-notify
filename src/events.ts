@@ -28,6 +28,7 @@ import {
   type FormChoice,
   hasQuestionReplySurface,
   hasQuestionSkipSurface,
+  isSessionOwnedID,
   listPendingQuestions,
   sessionInfo,
   trimMap,
@@ -356,8 +357,9 @@ export function createRouter(
   /**
    * The tap-answerable surface covers one choice field with 2..5 options.
    * String fields send the selected value; multiselect fields send a one-item
-   * array. Everything else stays notify-only; the message then points back to
-   * the terminal (formatQuestion plain mode).
+   * array, which the host rejects when `minItems > 1` (and always when
+   * `maxItems < 1`). Everything else stays notify-only; the message then
+   * points back to the terminal (formatQuestion plain mode).
    */
   function singleQuestionChoices(
     form: FormCreatedData["form"]
@@ -367,6 +369,10 @@ export function createRouter(
     const field = fields[0];
     const options = field?.options ?? [];
     if (!field || (field.type !== "string" && field.type !== "multiselect")) return undefined;
+    if (field.type === "multiselect") {
+      if ((field.minItems ?? 0) > 1) return undefined;
+      if (field.maxItems !== undefined && field.maxItems < 1) return undefined;
+    }
     if (options.length < 2 || options.length > 5) return undefined;
     return {
       fieldKey: field.key,
@@ -389,19 +395,32 @@ export function createRouter(
     const form = created?.form;
     if (!form || typeof form.id !== "string") return;
     if (ctx.formMsgs.has(form.id)) return; // already notified (restart recovery dedupe)
-    if (await muted(form.sessionID)) return;
-    // /stop may have run while the mute lookup was in flight.
-    if (ctx.silenced) return;
-    // Register synchronously so a live form.created racing the recovery
-    // startup window cannot duplicate the notification either.
+    // Reserve the id before the first await: a live form.created racing the
+    // recovery startup window must not pass the check above and send twice.
     ctx.formMsgs.set(form.id, -1);
+    const sessionOwned = isSessionOwnedID(form.sessionID);
+    // MCP elicitation forms use the `"global"` sentinel; there is no session
+    // to mute, and session.get would reject the non-`ses` ID.
+    if (sessionOwned && (await muted(form.sessionID))) {
+      ctx.formMsgs.delete(form.id);
+      return;
+    }
+    // /stop may have run while the mute lookup was in flight.
+    if (ctx.silenced) {
+      ctx.formMsgs.delete(form.id);
+      return;
+    }
     const question = singleQuestionChoices(form);
     const hasSurface = hasQuestionReplySurface(ctx);
     const buttons =
-      question && canTap() && hasSurface
+      question && sessionOwned && canTap() && hasSurface
         ? questionButtons(question.choices, hasQuestionSkipSurface(ctx))
         : undefined;
-    if (question && canTap() && !hasSurface) {
+    if (question && !sessionOwned) {
+      ctx.log(
+        `question form ${form.id} is not session-owned (${form.sessionID}), sending notify-only`
+      );
+    } else if (question && canTap() && !hasSurface) {
       ctx.log(`question surface not available for form ${form.id}, sending notify-only`);
     }
     try {

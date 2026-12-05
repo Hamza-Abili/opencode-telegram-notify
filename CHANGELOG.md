@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.8.0 — Tap-answerable questions on OpenCode 2.4.5+
+
+- Question notifications become tap-answerable on OpenCode 2.4.5+, the first
+  release that exposes `ctx.session.form` (`list/create/get/reply/cancel`,
+  upstream anomalyco/opencode#67863). One choice field with 2–5 options gets
+  buttons; answers use `session.form.reply` with the field key and machine
+  value (string fields send the value, multiselect fields a one-item array),
+  and Skip uses `session.form.cancel`. Older hosts keep the previous
+  `question.reply`/`question.reject` fallbacks or stay notify-only.
+- One-tap safety: MCP elicitation forms owned by the `"global"` sentinel stay
+  notify-only because the form client only accepts real `ses…` session IDs,
+  and multiselect fields with `minItems > 1` (or `maxItems < 1`) stay
+  notify-only because a single tap cannot satisfy them. No dead buttons.
+- A host-rejected answer (`Form.InvalidAnswerError`, e.g. a field constraint
+  the plugin could not see) now replaces the buttons with a terminal pointer
+  instead of offering a tap that can never succeed.
+- Question messages now include the field description — the built-in
+  `question` tool puts the actual question text there — so a tap message shows
+  what is being asked, not just the short header.
+- Restart recovery now also scans the newest 50 sessions in this root and
+  re-notifies their pending forms via `session.form.list` (OpenCode 2.4.5+),
+  so question buttons survive a plugin reload. Forms are in-memory, so a full
+  server restart still ends them. Legacy `question.list` recovery is kept.
+- Tested on OpenCode 2.4.5: 209 tests, live smoke 4/4, and a live
+  create → reply → get probe through the plugin helpers.
+
 ## 0.7.1 — Per-token poller state, persisted silence, hardening
 
 - The poller lock and update offset now live in a directory namespaced by a
