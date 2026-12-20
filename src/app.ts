@@ -12,6 +12,7 @@ import { type AppContext, createLogger } from "./context.ts";
 import { createRouter } from "./events.ts";
 import { startPoller } from "./poller.ts";
 import { consumeEvents, subscribeEvents } from "./stream.ts";
+import { forgetActivationTaps, hasPollerOwner } from "./taps.ts";
 import { TelegramClient } from "./telegram.ts";
 import type { V2Client } from "./types.ts";
 
@@ -106,7 +107,12 @@ function startConfigured(config: ReturnType<typeof loadConfig>, client: V2Client
     },
   });
   router = createRouter(ctx, { autoRecover: false });
-  if (interactive) void router.recover();
+  // A standby still recovers its own root when another activation in this
+  // process owns the poller and can route its taps. (If ownership arrives
+  // later from another process, only the acquiring activation's
+  // onInteractiveChange triggers recovery; a sibling started earlier stays
+  // unrecovered until its next reload.)
+  if (interactive || hasPollerOwner(ctx)) void router.recover();
 
   const stream = subscribeEvents(client, controller.signal);
   if (!stream) {
@@ -125,6 +131,7 @@ function startConfigured(config: ReturnType<typeof loadConfig>, client: V2Client
       controller.abort();
       router?.dispose();
       stopPoller();
+      forgetActivationTaps(ctx);
       interactive = false;
     },
   };

@@ -36,6 +36,14 @@ import {
 } from "./context.ts";
 import * as fmt from "./format.ts";
 import { decisionLabel, t } from "./i18n/index.ts";
+import {
+  forgetFormTap,
+  forgetPermissionTap,
+  forgetSessionTaps,
+  hasPollerOwner,
+  rememberFormTap,
+  rememberPermissionTap,
+} from "./taps.ts";
 import type { InlineButton } from "./telegram.ts";
 import type {
   ExecutionData,
@@ -158,7 +166,9 @@ export function createRouter(
   const state: RouterState = { idleTimers: new Map(), idleSentAt: new Map() };
 
   const cfg = ctx.config;
-  const canTap = () => cfg.interactions && ctx.interactive;
+  // A same-process poller owner can route this activation's button taps, even
+  // when this activation itself is only a standby for its own root.
+  const canTap = () => cfg.interactions && (ctx.interactive || hasPollerOwner(ctx));
   // Lowercased once: matching happens on every notify-worthy event. Empty
   // needles are dropped because `"".includes("")` would mute everything.
   const ignoreTitles = cfg.ignore.titles
@@ -318,12 +328,11 @@ export function createRouter(
       const messageId = await ctx.telegram.sendMessage(body, { buttons });
       ctx.permMsgs.set(req.id, messageId ?? -1);
       if (messageId !== undefined && buttons) {
-        ctx.pending.set(messageId, {
+        rememberPermissionTap(ctx, messageId, {
           sessionID: req.sessionID,
           requestID: req.id,
           action: req.action,
         });
-        trimMap(ctx.pending);
       }
       trimMap(ctx.permMsgs);
     } catch (error) {
@@ -340,7 +349,7 @@ export function createRouter(
     if (messageId === undefined) return;
     ctx.permMsgs.delete(reply.requestID);
     if (messageId < 0) return;
-    ctx.pending.delete(messageId);
+    forgetPermissionTap(ctx, messageId);
     try {
       const text =
         reply.reply === "reject"
@@ -430,14 +439,13 @@ export function createRouter(
       );
       ctx.formMsgs.set(form.id, messageId ?? -1);
       if (question && buttons && messageId !== undefined) {
-        ctx.pendingForms.set(messageId, {
+        rememberFormTap(ctx, messageId, {
           formID: form.id,
           sessionID: form.sessionID,
           fieldKey: question.fieldKey,
           fieldType: question.fieldType,
           options: question.choices,
         });
-        trimMap(ctx.pendingForms);
       }
       trimMap(ctx.formMsgs);
     } catch (error) {
@@ -458,7 +466,7 @@ export function createRouter(
       return;
     }
     ctx.formMsgs.delete(id);
-    ctx.pendingForms.delete(messageId);
+    forgetFormTap(ctx, messageId);
     try {
       const text = cancelled ? t(cfg.language, "doneCancelled") : t(cfg.language, "doneAnswered");
       await ctx.telegram.editMessageText(messageId, `<b>${fmt.escapeHtml(text)}</b>`);
@@ -596,12 +604,7 @@ export function createRouter(
           // cannot answer a request from a deleted session. Close bookkeeping
           // (permMsgs/formMsgs) stays: the maps are bounded, a late reply can
           // still edit the message, and redelivered events stay deduped.
-          for (const [messageId, pending] of ctx.pending) {
-            if (pending.sessionID === sid) ctx.pending.delete(messageId);
-          }
-          for (const [messageId, pending] of ctx.pendingForms) {
-            if (pending.sessionID === sid) ctx.pendingForms.delete(messageId);
-          }
+          forgetSessionTaps(ctx, sid);
           return;
         }
         case "permission.asked":
@@ -669,7 +672,7 @@ export function createRouter(
 
   /** Restore tap-buttons for questions that were pending before a restart. */
   async function recoverPendingQuestions(): Promise<void> {
-    if (ctx.silenced || !cfg.events.question || !ctx.interactive) return;
+    if (ctx.silenced || !cfg.events.question || !canTap()) return;
     try {
       for (const raw of await listPendingQuestions(ctx)) {
         const data = toFormCreatedData(raw);

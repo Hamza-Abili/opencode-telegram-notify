@@ -1,5 +1,24 @@
 # Changelog
 
+## 0.8.1 — Same-process tap routing for multi-root hosts
+
+- Fixed question (and permission) notifications arriving as plain notify-only
+  text when a project root's plugin activation is a standby for the poller.
+  OpenCode loads the plugin once per location: the first activation (usually
+  the global config root) wins the Telegram poller lock, while the activation
+  for the project root that actually emits the event never gets `interactive`.
+  Activations in the same process now share a process-level tap registry:
+  standbys show real buttons, and the poller owner routes each callback back
+  to the activation that sent the message, which answers through its own
+  location-scoped host client. Routes are keyed by bot token and chat, and
+  the originating activation's own chat/user allowlist gate is re-checked
+  before a routed tap is answered. Activations in a different process remain
+  notify-only (no dead buttons).
+- Pending-question recovery now also runs for a same-process standby when the
+  process has a poller owner; session deletion and activation dispose clear
+  the shared routes.
+- 220 tests; live smoke 4/4 on OpenCode 2.6.5.
+
 ## 0.8.0 — Tap-answerable questions on OpenCode 2.4.5+
 
 - Question notifications become tap-answerable on OpenCode 2.4.5+, the first

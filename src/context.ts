@@ -97,8 +97,9 @@ export interface AppContext {
   silenced: boolean;
   /**
    * Whether this activation currently owns the Telegram poller. Only the
-   * owner can receive button callbacks, so other instances send plain
-   * notifications instead of dead buttons.
+   * owner receives button callbacks directly; same-process standbys share tap
+   * routing with it (see taps.ts), while standbys in other processes send
+   * plain notifications instead of dead buttons.
    */
   interactive: boolean;
   /** Cached permission reply shape that this host accepted. */

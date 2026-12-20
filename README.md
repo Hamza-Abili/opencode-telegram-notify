@@ -72,7 +72,9 @@ a chat-with-your-agent relay, it never injects text into your sessions.
   `session.form.list` (older hosts use `question.list` when available); forms
   live in the running server's memory, so a full server restart still ends
   them. When the host exposes no reply surface at all, the message is
-  notify-only instead of showing dead buttons.
+  notify-only instead of showing dead buttons. Activations in the same
+  process as the poller owner share tap routing, so a project standby still
+  gets real buttons; activations in a different process stay notify-only.
 - ✅ / ❌ / ⏹ **Lifecycle events** — completion (debounced so mid-run pauses
   don't spam), failure with error type, cancellation (silent). Completion
   messages include the session's cumulative **token and cost usage** when the
@@ -86,14 +88,15 @@ a chat-with-your-agent relay, it never injects text into your sessions.
 - 🏠 **Multi-instance safe** — several OpenCode instances on one host: each
   notifies only for its own project root; one file lock per bot token
   guarantees a single `getUpdates` consumer; process-level event-id dedupe
-  means reloads don't double-send.
+  means reloads don't double-send; same-process activations route button taps
+  through the poller owner.
 - 🌐 **en / it / zh** notification language (BCP-47 tags accepted).
 - 🔒 **Private by default** — `hideCommands: true` replaces shell/tool args with
   a count; every log line and error message is token-redacted.
 
 ## Requirements
 
-- OpenCode **v2** (tested on 2.6.4; the 2.0.x line is also supported) or **v1.18+**
+- OpenCode **v2** (tested on 2.6.5; the 2.0.x line is also supported) or **v1.18+**
   (the hooks-based `@opencode-ai/plugin` contract, e.g. the 1.18/1.19 line).
   v1 has no per-plugin options, so its configuration is environment-driven only.
 - A Telegram bot token (via [@BotFather] — takes one minute) and the chat id of
@@ -307,8 +310,13 @@ One host can run several OpenCode instances (different roots, same bot token):
   `~/.cache/opencode-telegram-notify/<sha256(token) prefix>/poller.lock` and
   `poller.offset.json`, so **bots with different tokens never share a lock or
   an update offset**; instances of the *same* token share both on purpose;
-- every instance is notified only about its own root, so taps are routed by
-  whichever instance is polling;
+- every instance is notified only about its own root. Activations in the same
+  process as the poller owner share a process-level tap registry, so the owner
+  routes a button press back to the activation that sent the message and that
+  activation answers through its own host client (permissions and forms are
+  location-scoped). Activations in another process cannot be reached that way,
+  so they send notify-only messages with the terminal hint instead of dead
+  buttons;
 - losing activation (crash, machine restart), staleness after ~30 s lets the
   next instance take over. The last processed `update_id` and the `/stop`
   silence survive the handover, and standby instances mirror the silence flag

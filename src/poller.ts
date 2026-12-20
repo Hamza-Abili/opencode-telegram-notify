@@ -18,7 +18,6 @@
  * against redelivery within the same process lifetime.
  */
 
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -32,10 +31,19 @@ import {
 } from "./context.ts";
 import { escapeHtml, truncateHtml } from "./format.ts";
 import { decisionLabel, t } from "./i18n/index.ts";
-import { openPollerLock } from "./lock.ts";
+import { openPollerLock, tokenNamespace } from "./lock.ts";
+import {
+  forgetFormTap,
+  forgetPermissionTap,
+  formTap,
+  permissionTap,
+  registerPollerOwner,
+} from "./taps.ts";
 import type { TelegramUpdate } from "./telegram.ts";
 import { TelegramError } from "./telegram.ts";
 import type { PermissionDecision } from "./types.ts";
+
+export { tokenNamespace };
 
 export interface PollerOptions {
   /**
@@ -64,11 +72,6 @@ const FAILURE_DELAY_MS = 5_000;
 /** Offset + silence state; one file, written atomically, per bot token. */
 const STATE_FILE = "poller.offset.json";
 const SEEN_MAX = 2000;
-
-/** Stable per-token directory suffix: two bots on one host never share state. */
-export function tokenNamespace(token: string): string {
-  return createHash("sha256").update(token).digest("hex").slice(0, 16);
-}
 
 /**
  * Process-level seen-update registry, keyed by `<token namespace>:<update_id>`.
@@ -272,60 +275,69 @@ async function handleCallback(ctx: AppContext, update: TelegramUpdate): Promise<
   if (!userAllowed(ctx, cb.from?.id)) return;
 
   const messageId = cb.message.message_id;
-  const entry = messageId !== undefined ? ctx.pending.get(messageId) : undefined;
+  if (messageId === undefined) return;
+  const chatId = cb.message.chat?.id;
+  const fromId = cb.from?.id;
 
   // Question buttons: "q:<index>" answers the form's single field, "qskip"
   // rejects the question. Same ownership/chat gates as permission taps.
   if (cb.data && (cb.data === "qskip" || cb.data.startsWith("q:"))) {
-    const formEntry = messageId !== undefined ? ctx.pendingForms.get(messageId) : undefined;
-    if (!formEntry) {
+    const route = formTap(ctx, messageId);
+    if (!route) {
       await staleCallbackAck(ctx, cb.id, messageId);
       return;
     }
+    // The origin activation may restrict users more tightly than the poller
+    // owner: enforce its own chat/allowlist gate before answering its route.
+    if (!sameChat(route.ctx, chatId) || !userAllowed(route.ctx, fromId)) return;
     if (cb.data === "qskip") {
-      await answerForm(ctx, messageId, formEntry, null, cb.id);
+      await answerForm(route.ctx, messageId, route.entry, null, cb.id);
       return;
     }
-    const choice = formEntry.options[Number(cb.data.slice(2))];
+    const choice = route.entry.options[Number(cb.data.slice(2))];
     if (choice === undefined) {
       await staleCallbackAck(ctx, cb.id, messageId);
       return;
     }
-    await answerForm(ctx, messageId, formEntry, choice, cb.id);
+    await answerForm(route.ctx, messageId, route.entry, choice, cb.id);
     return;
   }
 
-  if (!entry || !cb.data) {
+  const route = permissionTap(ctx, messageId);
+  if (!route || !cb.data) {
     // Buttons from a previous instance / already settled.
     await staleCallbackAck(ctx, cb.id, messageId);
     return;
   }
+  if (!sameChat(route.ctx, chatId) || !userAllowed(route.ctx, fromId)) return;
 
+  const origin = route.ctx;
+  const entry = route.entry;
   const decision = DECISIONS[cb.data];
   if (!decision) {
-    await reportOutcome(ctx, undefined, cb.id, t(ctx.config.language, "expiredOrStale"));
+    await reportOutcome(origin, undefined, cb.id, t(origin.config.language, "expiredOrStale"));
     return;
   }
 
-  const lang = ctx.config.language;
+  const lang = origin.config.language;
   try {
-    await replyPermission(ctx, entry.sessionID, entry.requestID, decision);
-    ctx.pending.delete(messageId);
+    await replyPermission(origin, entry.sessionID, entry.requestID, decision);
+    forgetPermissionTap(origin, messageId);
     const text =
       decision === "reject"
         ? t(lang, "doneRejected")
         : t(lang, "doneAllowed", { decision: decisionLabel(lang, decision) });
-    await reportOutcome(ctx, messageId, cb.id, text);
+    await reportOutcome(origin, messageId, cb.id, text);
   } catch (error) {
-    logReplyError(ctx, "permission reply", error);
+    logReplyError(origin, "permission reply", error);
     if (isSettledError(error)) {
-      ctx.pending.delete(messageId);
-      await reportOutcome(ctx, messageId, cb.id, t(lang, "answeredInTerminal"));
+      forgetPermissionTap(origin, messageId);
+      await reportOutcome(origin, messageId, cb.id, t(lang, "answeredInTerminal"));
     } else {
       // Keep the pending entry and the message with its buttons: the user can
       // tap again after a transient network/server failure. Editing the body
       // here would remove the inline keyboard and the only interactive path.
-      await reportOutcome(ctx, undefined, cb.id, t(lang, "replyFailedRetry"));
+      await reportOutcome(origin, undefined, cb.id, t(lang, "replyFailedRetry"));
     }
   }
 }
@@ -393,7 +405,7 @@ async function answerForm(
       formEntry.fieldType,
       choice
     );
-    ctx.pendingForms.delete(messageId);
+    forgetFormTap(ctx, messageId);
     const text = choice === null ? t(lang, "doneSkipped") : t(lang, "doneAnswered");
     await reportOutcome(ctx, messageId, callbackId, text);
   } catch (error) {
@@ -403,10 +415,10 @@ async function answerForm(
       // Retrying the same tap can never succeed, so drop the buttons and
       // point at the terminal instead of looping "tap again". Checked before
       // the settled classifier: "Unknown form field" also contains "unknown form".
-      ctx.pendingForms.delete(messageId);
+      forgetFormTap(ctx, messageId);
       await reportOutcome(ctx, messageId, callbackId, t(lang, "answerNotTappable"));
     } else if (isSettledError(error)) {
-      ctx.pendingForms.delete(messageId);
+      forgetFormTap(ctx, messageId);
       await reportOutcome(ctx, messageId, callbackId, t(lang, "answeredInTerminal"));
     } else {
       // Keep the pending entry and the message with its buttons so the tap can
@@ -450,6 +462,7 @@ export function startPoller(ctx: AppContext, options: PollerOptions = {}): () =>
 
   let running = true;
   let owned = false;
+  let releaseOwner: (() => void) | undefined;
   let commandsAttempted = false;
   let heartbeat: ReturnType<typeof setInterval> | undefined;
   const controller = new AbortController();
@@ -474,7 +487,15 @@ export function startPoller(ctx: AppContext, options: PollerOptions = {}): () =>
   function setInteractive(value: boolean): void {
     if (owned === value) return;
     owned = value;
-    if (!value) commandsAttempted = false; // retry the menu after regaining ownership
+    if (value) {
+      // Let other activations in this process send real buttons: their taps
+      // are routed back here and answered through the origin activation.
+      releaseOwner = registerPollerOwner(ctx);
+    } else {
+      releaseOwner?.();
+      releaseOwner = undefined;
+      commandsAttempted = false; // retry the menu after regaining ownership
+    }
     ctx.interactive = value;
     try {
       options.onInteractiveChange?.(value);

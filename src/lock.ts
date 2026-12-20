@@ -7,9 +7,14 @@
  * pid plus a per-activation token, staleness by an old `at` timestamp.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+
+/** Stable per-token directory suffix: two bots on one host never share state. */
+export function tokenNamespace(token: string): string {
+  return createHash("sha256").update(token).digest("hex").slice(0, 16);
+}
 
 export interface PollerLock {
   /** Try to take the lock. `true` when this process holds it now. */
