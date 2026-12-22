@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.1 — Test isolation
+
+Same runtime code as 0.9.0, whose release was not published: one test
+failed on CI because a tap route left in the process-wide registry by an
+earlier test file answered a later test's callback (file order differs
+between machines). Tests now clear that registry before each test
+(`tests/setup.ts`, preloaded through `bunfig.toml`). The 0.9.0 notes below
+apply to this release.
+
 ## 0.9.0 — Fail-closed groups and delivery robustness
 
 **Behavior change (groups):** a group chat (negative `chatId`) without
