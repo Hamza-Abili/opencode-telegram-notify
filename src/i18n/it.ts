@@ -33,6 +33,8 @@ export const it = {
   questionSkip: "⏹ Salta",
   answeredInTerminal: "Già risposto (terminale)",
   expiredOrStale: "Scaduto o già risposto altrove",
+  answeredBy: "da {who}",
+  optionFallback: "Opzione {n}",
 
   // Fallback nel terminale
   answerInTerminal: "⌨️ Rispondi nel terminale — questo tipo di domanda non ha bottoni.",

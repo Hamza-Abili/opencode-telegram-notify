@@ -22,6 +22,7 @@
 
 import { resolve as resolvePath } from "node:path";
 import type { Language } from "./config.ts";
+import { groupLocked } from "./config.ts";
 import {
   type AppContext,
   type ChoiceFieldType,
@@ -29,7 +30,7 @@ import {
   hasQuestionReplySurface,
   hasQuestionSkipSurface,
   isSessionOwnedID,
-  listPendingQuestions,
+  listPendingRequests,
   sessionInfo,
   trimMap,
   trimSet,
@@ -44,7 +45,7 @@ import {
   rememberFormTap,
   rememberPermissionTap,
 } from "./taps.ts";
-import type { InlineButton } from "./telegram.ts";
+import { type InlineButton, TelegramError } from "./telegram.ts";
 import type {
   ExecutionData,
   FormCancelledData,
@@ -153,6 +154,22 @@ function permissionButtons(lang: Language): InlineButton[][] {
 export interface RouterOptions {
   /** Tests and the app call recover() when this instance owns the poller. */
   autoRecover?: boolean;
+  /**
+   * Minimum gap between two recovery scans (ms, default 10 min). Ownership can
+   * flap (409 from another consumer); the sends are deduped, the scan's API
+   * calls are not.
+   */
+  recoveryIntervalMs?: number;
+}
+
+/** Default minimum gap between two recovery scans. */
+const RECOVERY_INTERVAL_MS = 600_000;
+/** Low-value lifecycle messages are dropped instead of arriving minutes late. */
+const LIFECYCLE_MAX_WAIT_MS = 60_000;
+
+/** Telegram 400 on a message with buttons (e.g. a rejected button text). */
+function isButtonRejection(error: unknown): boolean {
+  return error instanceof TelegramError && error.code === 400;
 }
 
 export function createRouter(
@@ -168,7 +185,65 @@ export function createRouter(
   const cfg = ctx.config;
   // A same-process poller owner can route this activation's button taps, even
   // when this activation itself is only a standby for its own root.
-  const canTap = () => cfg.interactions && (ctx.interactive || hasPollerOwner(ctx));
+  // Fail closed for groups without an allowlist: notify-only (see config).
+  const canTap = () =>
+    cfg.interactions && !groupLocked(cfg.telegram) && (ctx.interactive || hasPollerOwner(ctx));
+  /**
+   * Requests settled while their notification was not (yet) sent: request or
+   * form id -> outcome text. A send that resolves later closes its message
+   * at once instead of leaving live buttons for a settled request.
+   */
+  const settled = new Map<string, string>();
+  /** Request/form ids whose notification is reserved but not yet sent. */
+  const inFlight = new Set<string>();
+  const bodies = ctx.msgBodies;
+  function rememberBody(messageId: number, body: string): void {
+    bodies.set(messageId, body);
+    trimMap(bodies);
+  }
+  /**
+   * Record an outcome for a notification that is still being prepared or
+   * sent. Reply events for requests with no pending send (muted, disabled,
+   * answered by tap, or a send that returned no message id) leave no entry.
+   */
+  function markSettled(id: string, outcome: string): void {
+    if (!inFlight.has(id)) return;
+    settled.set(id, outcome);
+    trimMap(settled);
+  }
+  /** Edit a message to its closed form: original body + outcome line. */
+  async function closeMessage(messageId: number, outcome: string, label: string): Promise<void> {
+    const body = bodies.get(messageId);
+    bodies.delete(messageId);
+    try {
+      await ctx.telegram.editMessageText(
+        messageId,
+        fmt.withOutcome(body, `<b>${fmt.escapeHtml(outcome)}</b>`, cfg.maxMessageChars)
+      );
+    } catch (error) {
+      ctx.logError(`${label} close edit failed: ${String(error)}`);
+    }
+  }
+  /**
+   * Send a request message. A Telegram 400 on a message with buttons (for
+   * example a button text it rejects) is retried once without buttons, so the
+   * user still learns about the request instead of losing it.
+   */
+  async function sendRequest(
+    body: string,
+    plainBody: string,
+    buttons: InlineButton[][] | undefined,
+    label: string
+  ): Promise<{ messageId: number | undefined; tappable: boolean }> {
+    try {
+      const messageId = await ctx.telegram.sendMessage(body, buttons ? { buttons } : {});
+      return { messageId, tappable: buttons !== undefined };
+    } catch (error) {
+      if (!buttons || !isButtonRejection(error)) throw error;
+      ctx.logError(`${label} with buttons rejected, sending notify-only: ${String(error)}`);
+      return { messageId: await ctx.telegram.sendMessage(plainBody), tappable: false };
+    }
+  }
   // Lowercased once: matching happens on every notify-worthy event. Empty
   // needles are dropped because `"".includes("")` would mute everything.
   const ignoreTitles = cfg.ignore.titles
@@ -311,34 +386,70 @@ export function createRouter(
     state.idleTimers.delete(sessionID);
   }
 
+  function permissionOutcome(reply: PermissionRepliedData): string {
+    return reply.reply === "reject"
+      ? t(cfg.language, "doneRejected")
+      : t(cfg.language, "doneAllowed", {
+          decision: decisionLabel(cfg.language, reply.reply ?? "once"),
+        });
+  }
+
   async function notifyPermission(data: unknown): Promise<void> {
     if (ctx.silenced || !cfg.events.permission) return;
     const req = data as PermissionAskedData;
     if (!req || typeof req.id !== "string") return;
     if (ctx.permMsgs.has(req.id)) return;
-    if (await muted(req.sessionID)) return;
-    // /stop may have run while the mute lookup was in flight.
-    if (ctx.silenced) return;
-    // Register before the network call so a fast reply/restart cannot race a
+    // Reserve before the first await so a fast reply/restart cannot race a
     // duplicate notification; -1 means "send in flight / not tap-answerable".
     ctx.permMsgs.set(req.id, -1);
+    inFlight.add(req.id);
+    const drop = (): void => {
+      ctx.permMsgs.delete(req.id);
+      settled.delete(req.id);
+      inFlight.delete(req.id);
+    };
+    // /stop may have run while the mute lookup was in flight.
+    if ((await muted(req.sessionID)) || ctx.silenced) return drop();
+    // Answered in the terminal during the mute lookup: nothing to announce.
+    if (settled.has(req.id) || ctx.disposed) return drop();
     const buttons = canTap() ? permissionButtons(cfg.language) : undefined;
     const body = fmt.formatPermission(req, fctx, buttons ? "buttons" : "plain");
+    const plainBody = fmt.formatPermission(req, fctx, "plain");
+    // What the request was, kept for the outcome edit (no answer hint).
+    const closedBody = fmt.formatPermission(req, fctx, "buttons");
+    let sent: { messageId: number | undefined; tappable: boolean };
     try {
-      const messageId = await ctx.telegram.sendMessage(body, { buttons });
-      ctx.permMsgs.set(req.id, messageId ?? -1);
-      if (messageId !== undefined && buttons) {
-        rememberPermissionTap(ctx, messageId, {
-          sessionID: req.sessionID,
-          requestID: req.id,
-          action: req.action,
-        });
-      }
-      trimMap(ctx.permMsgs);
+      sent = await sendRequest(body, plainBody, buttons, "permission notify");
     } catch (error) {
       // Drop the marker so a host that redelivers the event can send again.
-      ctx.permMsgs.delete(req.id);
+      drop();
       ctx.logError(`permission notify failed: ${String(error)}`);
+      return;
+    }
+    const { messageId } = sent;
+    const outcome = settled.get(req.id);
+    inFlight.delete(req.id);
+    settled.delete(req.id);
+    if (outcome !== undefined) {
+      // Settled while the send was in flight: close the message right away
+      // instead of leaving buttons for a request that no longer exists.
+      drop();
+      if (messageId !== undefined) {
+        rememberBody(messageId, closedBody);
+        await closeMessage(messageId, outcome, "permission");
+      }
+      return;
+    }
+    ctx.permMsgs.set(req.id, messageId ?? -1);
+    trimMap(ctx.permMsgs);
+    if (messageId === undefined) return;
+    rememberBody(messageId, closedBody);
+    if (sent.tappable) {
+      rememberPermissionTap(ctx, messageId, {
+        sessionID: req.sessionID,
+        requestID: req.id,
+        action: req.action,
+      });
     }
   }
 
@@ -346,21 +457,16 @@ export function createRouter(
     const reply = data as PermissionRepliedData;
     if (!reply || typeof reply.requestID !== "string") return;
     const messageId = ctx.permMsgs.get(reply.requestID);
-    if (messageId === undefined) return;
-    ctx.permMsgs.delete(reply.requestID);
-    if (messageId < 0) return;
-    forgetPermissionTap(ctx, messageId);
-    try {
-      const text =
-        reply.reply === "reject"
-          ? t(cfg.language, "doneRejected")
-          : t(cfg.language, "doneAllowed", {
-              decision: decisionLabel(cfg.language, reply.reply ?? "once"),
-            });
-      await ctx.telegram.editMessageText(messageId, fmt.escapeHtml(text));
-    } catch (error) {
-      ctx.logError(`permission close edit failed: ${String(error)}`);
+    if (messageId === undefined || messageId < 0) {
+      // Still in flight: remember the outcome so the send path closes the
+      // message when it resolves. Otherwise there is nothing to close.
+      markSettled(reply.requestID, permissionOutcome(reply));
+      if (!inFlight.has(reply.requestID)) ctx.permMsgs.delete(reply.requestID);
+      return;
     }
+    ctx.permMsgs.delete(reply.requestID);
+    forgetPermissionTap(ctx, messageId);
+    await closeMessage(messageId, permissionOutcome(reply), "permission");
   }
 
   /**
@@ -386,13 +492,16 @@ export function createRouter(
     return {
       fieldKey: field.key,
       fieldType: field.type,
-      choices: options.map((o) => ({ value: o.value, label: o.label || o.value })),
+      choices: options.map((o, i) => ({
+        value: o.value,
+        label: fmt.optionLabel(o, i, cfg.language),
+      })),
     };
   }
 
   function questionButtons(choices: FormChoice[], withSkip: boolean): InlineButton[][] {
     const rows: InlineButton[][] = choices.map((choice, i) => [
-      { text: choice.label.slice(0, 60), callback_data: `q:${i}` },
+      { text: fmt.truncate(choice.label, 60), callback_data: `q:${i}` },
     ]);
     if (withSkip) rows.push([{ text: t(cfg.language, "questionSkip"), callback_data: "qskip" }]);
     return rows;
@@ -407,18 +516,20 @@ export function createRouter(
     // Reserve the id before the first await: a live form.created racing the
     // recovery startup window must not pass the check above and send twice.
     ctx.formMsgs.set(form.id, -1);
+    inFlight.add(form.id);
+    const drop = (): void => {
+      ctx.formMsgs.delete(form.id);
+      settled.delete(form.id);
+      inFlight.delete(form.id);
+    };
     const sessionOwned = isSessionOwnedID(form.sessionID);
     // MCP elicitation forms use the `"global"` sentinel; there is no session
     // to mute, and session.get would reject the non-`ses` ID.
-    if (sessionOwned && (await muted(form.sessionID))) {
-      ctx.formMsgs.delete(form.id);
-      return;
-    }
+    if (sessionOwned && (await muted(form.sessionID))) return drop();
     // /stop may have run while the mute lookup was in flight.
-    if (ctx.silenced) {
-      ctx.formMsgs.delete(form.id);
-      return;
-    }
+    if (ctx.silenced) return drop();
+    // Answered in the terminal during the mute lookup: nothing to announce.
+    if (settled.has(form.id) || ctx.disposed) return drop();
     const question = singleQuestionChoices(form);
     const hasSurface = hasQuestionReplySurface(ctx);
     const buttons =
@@ -432,26 +543,43 @@ export function createRouter(
     } else if (question && canTap() && !hasSurface) {
       ctx.log(`question surface not available for form ${form.id}, sending notify-only`);
     }
+    const body = fmt.formatQuestion(created, fctx, buttons ? "buttons" : "plain");
+    const plainBody = fmt.formatQuestion(created, fctx, "plain");
+    const closedBody = fmt.formatQuestion(created, fctx, "closed");
+    let sent: { messageId: number | undefined; tappable: boolean };
     try {
-      const messageId = await ctx.telegram.sendMessage(
-        fmt.formatQuestion(created, fctx, buttons ? "buttons" : "plain"),
-        buttons ? { buttons } : {}
-      );
-      ctx.formMsgs.set(form.id, messageId ?? -1);
-      if (question && buttons && messageId !== undefined) {
-        rememberFormTap(ctx, messageId, {
-          formID: form.id,
-          sessionID: form.sessionID,
-          fieldKey: question.fieldKey,
-          fieldType: question.fieldType,
-          options: question.choices,
-        });
-      }
-      trimMap(ctx.formMsgs);
+      sent = await sendRequest(body, plainBody, buttons, "question notify");
     } catch (error) {
       // Drop the marker so a host that redelivers the event can send again.
-      ctx.formMsgs.delete(form.id);
+      drop();
       ctx.logError(`question notify failed: ${String(error)}`);
+      return;
+    }
+    const { messageId } = sent;
+    const outcome = settled.get(form.id);
+    inFlight.delete(form.id);
+    settled.delete(form.id);
+    if (outcome !== undefined) {
+      // Settled while the send was in flight: close it right away.
+      drop();
+      if (messageId !== undefined) {
+        rememberBody(messageId, closedBody);
+        await closeMessage(messageId, outcome, "question");
+      }
+      return;
+    }
+    ctx.formMsgs.set(form.id, messageId ?? -1);
+    trimMap(ctx.formMsgs);
+    if (messageId === undefined) return;
+    rememberBody(messageId, closedBody);
+    if (question && sent.tappable) {
+      rememberFormTap(ctx, messageId, {
+        formID: form.id,
+        sessionID: form.sessionID,
+        fieldKey: question.fieldKey,
+        fieldType: question.fieldType,
+        options: question.choices,
+      });
     }
   }
 
@@ -460,19 +588,17 @@ export function createRouter(
       ? (data as FormCancelledData | undefined)?.id
       : (data as FormRepliedData | undefined)?.id;
     if (typeof id !== "string") return;
+    const outcome = cancelled ? t(cfg.language, "doneCancelled") : t(cfg.language, "doneAnswered");
     const messageId = ctx.formMsgs.get(id);
     if (messageId === undefined || messageId < 0) {
-      ctx.formMsgs.delete(id);
+      // Still in flight: the send path closes it. Otherwise nothing to close.
+      markSettled(id, outcome);
+      if (!inFlight.has(id)) ctx.formMsgs.delete(id);
       return;
     }
     ctx.formMsgs.delete(id);
     forgetFormTap(ctx, messageId);
-    try {
-      const text = cancelled ? t(cfg.language, "doneCancelled") : t(cfg.language, "doneAnswered");
-      await ctx.telegram.editMessageText(messageId, `<b>${fmt.escapeHtml(text)}</b>`);
-    } catch (error) {
-      ctx.logError(`question close edit failed: ${String(error)}`);
-    }
+    await closeMessage(messageId, outcome, "question");
   }
 
   function scheduleIdle(sessionID: string): void {
@@ -512,7 +638,9 @@ export function createRouter(
         state.idleSentAt.set(sessionID, Date.now());
         trimMap(state.idleSentAt);
         void ctx.telegram
-          .sendMessage(fmt.formatCompleted(sessionID, fctx, cfg.events.usage ? info : undefined))
+          .sendMessage(fmt.formatCompleted(sessionID, fctx, cfg.events.usage ? info : undefined), {
+            maxWaitMs: LIFECYCLE_MAX_WAIT_MS,
+          })
           .catch((error) => ctx.logError(`completed notify failed: ${String(error)}`));
       } catch (error) {
         ctx.logError(`completed notify failed: ${String(error)}`);
@@ -639,7 +767,7 @@ export function createRouter(
           // /stop may have run while the mute lookup was in flight.
           if (ctx.silenced) return;
           await ctx.telegram
-            .sendMessage(fmt.formatFailed(d.error, fctx))
+            .sendMessage(fmt.formatFailed(d.error, fctx), { maxWaitMs: LIFECYCLE_MAX_WAIT_MS })
             .catch((error) => ctx.logError(`failed notify: ${String(error)}`));
           return;
         }
@@ -653,7 +781,10 @@ export function createRouter(
           // /stop may have run while the mute lookup was in flight.
           if (ctx.silenced) return;
           await ctx.telegram
-            .sendMessage(fmt.formatCancelled(d.sessionID, fctx), { silent: true })
+            .sendMessage(fmt.formatCancelled(d.sessionID, fctx), {
+              silent: true,
+              maxWaitMs: LIFECYCLE_MAX_WAIT_MS,
+            })
             .catch((error) => ctx.logError(`cancelled notify: ${String(error)}`));
           return;
         }
@@ -670,20 +801,55 @@ export function createRouter(
     state.idleTimers.clear();
   }
 
-  /** Restore tap-buttons for questions that were pending before a restart. */
-  async function recoverPendingQuestions(): Promise<void> {
-    if (ctx.silenced || !cfg.events.question || !canTap()) return;
-    try {
-      for (const raw of await listPendingQuestions(ctx)) {
-        const data = toFormCreatedData(raw);
-        if (data) await notifyQuestion(data);
+  const recoveryInterval = options.recoveryIntervalMs ?? RECOVERY_INTERVAL_MS;
+  let recovering: Promise<void> | undefined;
+  let lastRecovery = Number.NEGATIVE_INFINITY;
+
+  /**
+   * Restore tap buttons for questions and permissions that were pending
+   * before a plugin reload or a poller handover. Deduped against messages
+   * this activation already sent; rate-limited and single-flight because
+   * ownership can flap.
+   */
+  function recoverPending(): Promise<void> {
+    if (recovering) return recovering;
+    if (ctx.silenced || ctx.disposed || !canTap()) return Promise.resolve();
+    if (!cfg.events.question && !cfg.events.permission) return Promise.resolve();
+    if (Date.now() - lastRecovery < recoveryInterval) return Promise.resolve();
+    lastRecovery = Date.now();
+    recovering = (async () => {
+      try {
+        const found = await listPendingRequests(ctx);
+        if (cfg.events.permission) {
+          for (const raw of found.permissions) {
+            if (ctx.disposed) return;
+            const req = raw as PermissionAskedData | undefined;
+            if (typeof req?.id === "string" && typeof req.sessionID === "string") {
+              await notifyPermission({
+                ...req,
+                action: typeof req.action === "string" ? req.action : "",
+                resources: Array.isArray(req.resources) ? req.resources : [],
+              });
+            }
+          }
+        }
+        if (cfg.events.question) {
+          for (const raw of found.questions) {
+            if (ctx.disposed) return;
+            const data = toFormCreatedData(raw);
+            if (data) await notifyQuestion(data);
+          }
+        }
+      } catch (error) {
+        ctx.logError(`pending request recovery failed: ${String(error)}`);
+      } finally {
+        recovering = undefined;
       }
-    } catch (error) {
-      ctx.logError(`question recovery failed: ${String(error)}`);
-    }
+    })();
+    return recovering;
   }
 
-  if (options.autoRecover !== false) void recoverPendingQuestions();
+  if (options.autoRecover !== false) void recoverPending();
 
-  return { handle, dispose, recover: recoverPendingQuestions };
+  return { handle, dispose, recover: recoverPending };
 }

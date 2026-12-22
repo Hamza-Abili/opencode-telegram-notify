@@ -35,6 +35,7 @@
  *   - v1 has no `form.*` question flow, so questions are simply not available.
  */
 
+import { randomUUID } from "node:crypto";
 import { createApp } from "./app.ts";
 import type { PermissionDecision, V2Client, V2EventEnvelope } from "./types.ts";
 
@@ -134,6 +135,10 @@ export function createV1EventMapper(
   directory: string
 ): (event: unknown) => V2EventEnvelope | undefined {
   let occurrence = 0;
+  // Occurrence-based ids restart at 0 for every mapper, but the seen-event
+  // set is process-wide: a per-mapper nonce keeps a reloaded plugin from
+  // matching (and silently dropping) the previous instance's ids.
+  const nonce = randomUUID().slice(0, 8);
   const titles = new Map<string, string>();
   const knownParents = new Set<string>();
   const location = { directory };
@@ -242,7 +247,7 @@ export function createV1EventMapper(
         if (titleChanged) titles.set(session.id, session.title as string);
         if (parentNow) knownParents.add(session.id);
         return {
-          id: `v1:session.created:${session.id}:u${++occurrence}`,
+          id: `v1:session.created:${nonce}:${session.id}:u${++occurrence}`,
           type: "session.created",
           location,
           data: {
@@ -259,7 +264,7 @@ export function createV1EventMapper(
         titles.delete(session.id);
         knownParents.delete(session.id);
         return {
-          id: `v1:session.deleted:${session.id}:${++occurrence}`,
+          id: `v1:session.deleted:${nonce}:${session.id}:${++occurrence}`,
           type: "session.deleted",
           location,
           data: { sessionID: session.id, parentID: session.parentID },
@@ -270,7 +275,7 @@ export function createV1EventMapper(
         const sessionID = props.sessionID;
         if (typeof sessionID !== "string") return undefined;
         return {
-          id: `v1:activity:${sessionID}:${++occurrence}`,
+          id: `v1:activity:${nonce}:${sessionID}:${++occurrence}`,
           type: "session.execution.started",
           location,
           data: { sessionID },
@@ -281,7 +286,7 @@ export function createV1EventMapper(
         const sessionID = props.sessionID;
         if (typeof sessionID !== "string") return undefined;
         return {
-          id: `v1:idle:${sessionID}:${++occurrence}`,
+          id: `v1:idle:${nonce}:${sessionID}:${++occurrence}`,
           type: "session.execution.succeeded",
           location,
           data: { sessionID },
@@ -295,14 +300,14 @@ export function createV1EventMapper(
         const message = err?.data?.message ?? "";
         if (err?.name === "MessageAbortedError") {
           return {
-            id: `v1:interrupted:${sessionID}:${++occurrence}`,
+            id: `v1:interrupted:${nonce}:${sessionID}:${++occurrence}`,
             type: "session.execution.interrupted",
             location,
             data: { sessionID, reason: message },
           };
         }
         return {
-          id: `v1:failed:${sessionID}:${++occurrence}`,
+          id: `v1:failed:${nonce}:${sessionID}:${++occurrence}`,
           type: "session.execution.failed",
           location,
           data: { sessionID, error: { type: err?.name ?? "error", message } },

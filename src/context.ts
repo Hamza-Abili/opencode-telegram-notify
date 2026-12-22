@@ -93,6 +93,13 @@ export interface AppContext {
   permMsgs: Map<string, number>;
   /** form id -> telegram message id, to close question messages. */
   formMsgs: Map<string, number>;
+  /**
+   * Telegram message id -> closed-form body of the request (no buttons hint),
+   * so outcome edits keep what was asked instead of erasing it.
+   */
+  msgBodies: Map<number, string>;
+  /** Set when the activation is disposed; late sends must not register routes. */
+  disposed?: boolean;
   /** True after /stop in the bound chat; re-enabled by /start. */
   silenced: boolean;
   /**
@@ -117,7 +124,8 @@ export function createLogger(
   if (logFile) {
     write = (line) => {
       try {
-        fs.appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`);
+        // 0600 at creation: log lines carry session titles and project paths.
+        fs.appendFileSync(logFile, `${new Date().toISOString()} ${line}\n`, { mode: 0o600 });
       } catch {
         // never let logging break the plugin
       }
@@ -365,49 +373,92 @@ export async function sessionInfo(
   }
 }
 
+/** Concurrent per-session list calls during recovery. */
+const RECOVERY_CONCURRENCY = 4;
+
+/** Run `task` over `items` with at most `limit` calls in flight. */
+async function eachLimited<T>(
+  items: T[],
+  limit: number,
+  task: (item: T) => Promise<void>
+): Promise<void> {
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < items.length) {
+      const item = items[next++] as T;
+      await task(item);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+}
+
+function listItems(result: unknown): unknown[] {
+  if (Array.isArray(result)) return result;
+  const data = (result as { data?: unknown; items?: unknown } | undefined)?.data;
+  if (Array.isArray(data)) return data;
+  const items = (result as { items?: unknown } | undefined)?.items;
+  return Array.isArray(items) ? items : [];
+}
+
+/** Pending requests found by restart/handover recovery. */
+export interface PendingRequests {
+  /** Bare form/question objects; normalized by the router. */
+  questions: unknown[];
+  /** Pending permission requests (`Permission.Request` shape). */
+  permissions: unknown[];
+}
+
 /**
- * List pending questions for restart recovery: the legacy global
- * `question.list` when the host exposes it, plus pending v2 forms for recent
- * sessions in this root. Returns bare form/question objects; the caller
- * normalizes them with `toFormCreatedData`.
+ * List pending questions and permissions for restart recovery: the legacy
+ * global `question.list` when the host exposes it, plus, for the newest
+ * sessions of this root, pending v2 forms (`session.form.list`, 2.4.5+) and
+ * pending permissions (`permission.list({sessionID})`). One `session.list`
+ * call, then bounded-concurrency per-session calls.
  */
-export async function listPendingQuestions(ctx: AppContext): Promise<unknown[]> {
-  const out: unknown[] = [];
+export async function listPendingRequests(ctx: AppContext): Promise<PendingRequests> {
+  const out: PendingRequests = { questions: [], permissions: [] };
 
   const list = questionSurface(ctx)?.list;
   if (list) {
     try {
-      const result = await list({ directory: ctx.root });
-      if (Array.isArray(result)) out.push(...result);
-      else if (Array.isArray((result as { items?: unknown[] } | undefined)?.items))
-        out.push(...(result as { items: unknown[] }).items);
+      out.questions.push(...listItems(await list({ directory: ctx.root })));
     } catch (error) {
       ctx.logError(`question.list failed: ${String(error)}`);
     }
   }
 
-  // v2.4.5+: forms live in the Location's in-memory cache, so recovery scans
-  // recent sessions of this root and asks each one for pending forms.
+  // Forms and permission requests live in the running server's memory, so
+  // recovery scans recent sessions of this root and asks each one.
   const formList = ctx.client.session?.form?.list;
+  const permissionList = ctx.client.permission?.list;
   const sessionList = ctx.client.session?.list;
-  if (formList && sessionList) {
+  if ((formList || permissionList) && sessionList) {
     try {
       const page = await sessionList({
         limit: RECOVERY_SESSION_LIMIT,
         archived: false,
         directory: ctx.root,
       });
-      const sessions = Array.isArray(page) ? page : Array.isArray(page?.data) ? page.data : [];
-      for (const session of sessions) {
-        if (typeof session?.id !== "string") continue;
-        try {
-          const forms = await formList({ sessionID: session.id });
-          if (Array.isArray(forms)) out.push(...forms);
-          else if (Array.isArray(forms?.data)) out.push(...forms.data);
-        } catch (error) {
-          ctx.logError(`session.form.list failed for ${session.id}: ${String(error)}`);
+      const ids = listItems(page)
+        .map((session) => (session as { id?: unknown } | undefined)?.id)
+        .filter((id): id is string => typeof id === "string")
+        .slice(0, RECOVERY_SESSION_LIMIT);
+      await eachLimited(ids, RECOVERY_CONCURRENCY, async (sessionID) => {
+        if (formList) {
+          try {
+            out.questions.push(...listItems(await formList({ sessionID })));
+          } catch (error) {
+            ctx.logError(`session.form.list failed for ${sessionID}: ${String(error)}`);
+          }
         }
-      }
+        if (permissionList) {
+          try {
+            out.permissions.push(...listItems(await permissionList({ sessionID })));
+          } catch (error) {
+            ctx.logError(`permission.list failed for ${sessionID}: ${String(error)}`);
+          }
+        }
+      });
     } catch (error) {
       ctx.logError(`session.list failed: ${String(error)}`);
     }

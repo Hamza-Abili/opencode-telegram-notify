@@ -158,10 +158,11 @@ describe("redactToken", () => {
 });
 
 describe("boundedRetryAfter", () => {
-  test("clamps Telegram retry_after to a sane window", () => {
+  test("honours Telegram retry_after up to a 1 h sanity cap", () => {
     expect(boundedRetryAfter(undefined)).toBe(3000);
     expect(boundedRetryAfter(1)).toBe(1000);
-    expect(boundedRetryAfter(3600)).toBe(30_000);
+    expect(boundedRetryAfter(3600)).toBe(3_600_000);
+    expect(boundedRetryAfter(86_400)).toBe(3_600_000);
     expect(boundedRetryAfter(0)).toBe(1000);
     expect(boundedRetryAfter(5, 10_000)).toBe(5000);
     expect(boundedRetryAfter(3600, 10)).toBe(10);

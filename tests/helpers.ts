@@ -130,6 +130,7 @@ export function mkContext(
     pendingForms: new Map(),
     permMsgs: new Map(),
     formMsgs: new Map(),
+    msgBodies: new Map(),
     silenced: false,
     interactive: true,
     log: () => undefined,

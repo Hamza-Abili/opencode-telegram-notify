@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.9.0 — Fail-closed groups and delivery robustness
+
+**Behavior change (groups):** a group chat (negative `chatId`) without
+`telegram.allowedUserIds` now fails closed. Permission and question messages
+are notify-only (no buttons), and taps and commands, including `/stop`, are
+ignored. A startup log line explains this. Set `allowedUserIds`, or opt out
+explicitly with `telegram.allowAnyGroupMember: true`. v1 hosts can use
+`TELEGRAM_ALLOWED_USER_IDS` and `TELEGRAM_ALLOW_ANY_GROUP_MEMBER`. Private
+chats are unchanged. A group that ran `/stop` before upgrading stays silenced
+while it fails closed, because `/start` is ignored as well. Set
+`allowedUserIds`, then send `/start`; the startup log says so. `${VAR}` values
+in `allowedUserIds` are expanded before splitting, so one variable can hold a
+comma-separated list.
+
+- A permission or question answered while its notification was still being
+  sent (or during the mute lookup) is now closed as soon as the send resolves.
+  Before, it kept live buttons that answered "answered in terminal".
+- Telegram 429 `retry_after` is honoured in full per lane. Before, it was
+  clamped to 30 s and retried inside the flood window. Callback acks, edits and
+  notifications use separate lanes, so a tap's toast never waits behind queued
+  notifications or behind an edit in a flood wait. A call's wait budget starts
+  when it is queued, and both the budget and the abort signal apply while the
+  call is still waiting behind earlier calls on its lane. Acks have 10 s. Calls made while the poller handles an
+  update (tap edits, command replies) have 15 s and use the poller's abort
+  signal, so a long `retry_after` can neither stall polling nor hold the lock
+  after dispose. Completion, failure and cancellation messages that would wait
+  more than 60 s are dropped and logged. The poller also honours a
+  `getUpdates` 429, and the bot-menu registration (`setMyCommands`) no longer
+  blocks polling.
+- `sendMessage` is no longer retried after an ambiguous failure (timeout,
+  connection reset, 5xx), which could create duplicate messages with orphan
+  buttons. Only DNS/connect failures, where nothing was delivered, are retried.
+  Edits, acks and `setMyCommands` stay retried because they are idempotent.
+  `sendMessage` uses one 20 s attempt.
+- A callback whose data does not match its message (a question button on a
+  permission message, or an out-of-range option) only gets a toast. It no
+  longer strips the keyboard of a request that is still pending.
+- An activation disposed while a send was in flight (plugin hot-reload) no
+  longer registers a tap route to the dead activation.
+- Truncation is grapheme-safe (no lone surrogates, no split emoji sequences),
+  including question button labels. An empty option label falls back to the
+  value, then to "Option N". A message rejected with HTTP 400 while it has
+  buttons is re-sent once without buttons, so the request is not lost.
+- Reload/handover recovery now also re-announces pending **permissions**
+  through the v2 plugin context's `permission.list({sessionID})`. Its presence
+  and bare-array return were verified live on OpenCode 2.6.6. Recovery is
+  single-flight, runs at most once per 10 minutes, and makes at most 4
+  per-session calls at a time.
+- v1 lifecycle event ids carry a per-mapper nonce. A reloaded v1 plugin no
+  longer collides with the previous instance's ids in the process-wide dedupe
+  set, which silently dropped completion and failure notifications.
+- Outcome edits keep the original request text, with the outcome line
+  underneath (`by @user` for taps). Stale "outdated" edits keep the message's
+  visible text.
+- The first `getUpdates` 409 Conflict of a streak is logged, with a
+  `deleteWebhook` hint when a webhook is the cause (the README already
+  described this log line).
+- README: the chat-id instructions no longer claim that `/start` works before a
+  chat id is configured. Use `@userinfobot` or `getUpdates`.
+- The token redaction also covers the URL-encoded token and the bare secret
+  half. The log, lock and state files are created `0600` (lock dir `0700`),
+  whatever the umask.
+- Poller back-off sleeps are abortable, so dispose releases the lock promptly.
+  An update whose handling throws is logged and skipped instead of being
+  replayed forever.
+- 273 tests (53 new audit regressions in `tests/audit.test.ts`, all fakes).
+
 ## 0.8.1 — Same-process tap routing for multi-root hosts
 
 - Fixed question (and permission) notifications arriving as plain notify-only

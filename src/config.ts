@@ -52,6 +52,30 @@ export interface TelegramConfig {
   botToken: string;
   chatId: string;
   allowedUserIds: string[];
+  /**
+   * Explicit opt-out of the group fail-closed rule: with an empty
+   * `allowedUserIds`, any group member may tap buttons and run commands.
+   */
+  allowAnyGroupMember?: boolean;
+}
+
+/** Telegram group and supergroup chat ids are negative. */
+export function isGroupChatId(chatId: string): boolean {
+  return /^-\d+$/.test(chatId.trim());
+}
+
+/**
+ * Fail-closed rule for groups: a group chat without `allowedUserIds` (and
+ * without the explicit `allowAnyGroupMember` opt-out) gets notify-only
+ * messages, and its taps and commands are ignored. Otherwise any member could
+ * approve a permission or `/stop` the bot.
+ */
+export function groupLocked(telegram: TelegramConfig): boolean {
+  return (
+    isGroupChatId(telegram.chatId) &&
+    telegram.allowedUserIds.length === 0 &&
+    telegram.allowAnyGroupMember !== true
+  );
 }
 
 /**
@@ -156,7 +180,8 @@ function asStringList(value: unknown, separator: RegExp = /[,\s]+/): string[] {
  * Throws ConfigError with a precise message when required values are missing.
  *
  * OpenCode v1 has no per-plugin options, so the flat environment variables
- * `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` and `TELEGRAM_LANGUAGE` act as
+ * `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `TELEGRAM_LANGUAGE`,
+ * `TELEGRAM_ALLOWED_USER_IDS` and `TELEGRAM_ALLOW_ANY_GROUP_MEMBER` act as
  * fallbacks for the corresponding values.
  */
 export function loadConfig(
@@ -219,9 +244,17 @@ export function loadConfig(
     telegram: {
       botToken,
       chatId: chatIdRaw,
-      allowedUserIds: asStringList(tg.allowedUserIds)
-        .map((v) => expandEnv(v, env).trim())
+      // v1 has no per-plugin options: TELEGRAM_ALLOWED_USER_IDS and
+      // TELEGRAM_ALLOW_ANY_GROUP_MEMBER are the environment fallbacks.
+      // Expand first, then split: "${TELEGRAM_ALLOWED_USER_IDS}" may itself
+      // hold a comma/space separated list.
+      allowedUserIds: asStringList(tg.allowedUserIds ?? env.TELEGRAM_ALLOWED_USER_IDS)
+        .flatMap((v) => asStringList(expandEnv(v, env)))
         .filter((v) => v.length > 0),
+      allowAnyGroupMember: asBool(
+        tg.allowAnyGroupMember ?? env.TELEGRAM_ALLOW_ANY_GROUP_MEMBER,
+        false
+      ),
     },
     language,
     events: {

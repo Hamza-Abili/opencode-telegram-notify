@@ -189,6 +189,13 @@ export interface V2Client {
   };
   permission?: {
     reply(input: PermissionReplyDecision | PermissionReplyCompat): Promise<void>;
+    /**
+     * Pending permission requests of one session (v2 plugin context,
+     * `session.permission.list`). Used by reload/handover recovery.
+     */
+    list?(input: {
+      sessionID: string;
+    }): Promise<PermissionAskedData[] | { data?: PermissionAskedData[] }>;
   };
   /**
    * Internal hint used by the v1 adapter: which key its permission surface

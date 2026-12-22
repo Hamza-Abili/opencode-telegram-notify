@@ -37,6 +37,8 @@ export const en = {
   questionSkip: "⏹ Skip",
   answeredInTerminal: "Already answered (terminal)",
   expiredOrStale: "Outdated or answered elsewhere",
+  answeredBy: "by {who}",
+  optionFallback: "Option {n}",
 
   // Terminal fallbacks
   answerInTerminal: "⌨️ Answer in your terminal — this question type is not tap-answerable.",

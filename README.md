@@ -56,9 +56,19 @@ a chat-with-your-agent relay, it never injects text into your sessions.
   *Always allow*, *Reject* — mapped to `client.permission.reply`
   (`once` / `always` / `reject`). Tap-only: no free text, no prompt injection,
   no auto-approval.
-- ✍️ **Live feedback** — buttons are replaced with ✅/🚫 confirmations and a
-  toast appears on tap; on next OpenCode restart older buttons answer politely
-  with "outdated" instead of dying silently.
+- ✍️ **Live feedback** — on tap the buttons are replaced with a ✅/🚫 outcome
+  line *under the original request* (so the chat keeps what was allowed, and
+  `by @user` for taps), and a toast appears; a request answered in the
+  terminal closes the same way, even when it was answered while the
+  notification was still being sent. Buttons from an older activation answer
+  politely with "outdated" instead of dying silently; a button that does not
+  match its message only gets a toast and never removes the keyboard of a
+  pending request.
+- 🔁 **Reload recovery** — after a plugin reload or a poller handover, pending
+  permissions (OpenCode v2 `permission.list`, verified on 2.6.6) and pending
+  questions in the newest 50 sessions of the project are re-announced with
+  buttons. The scan runs at most once per 10 minutes with at most 4 calls in
+  flight.
 - ❓ **Questions** (v2 `form.*`) answered in chat: questions with one choice
   field (2–5 options) arrive as tap buttons on OpenCode **2.4.5+** (answer via
   `session.form.reply`, skip via `session.form.cancel`; older hosts fall back to
@@ -113,9 +123,13 @@ a chat-with-your-agent relay, it never injects text into your sessions.
 
 1. In Telegram, chat with `@BotFather`, send `/newbot`, follow prompts, copy the
    token (looks like `123456789:AA…`).
-2. Send `/start` to your bot once, then find your numeric chat id — the
-   `/start` reply echoes your chat id in a copy block, or message
-   `@userinfobot`.
+2. Find your numeric chat id **before** configuring the plugin (the plugin
+   needs it to start and ignores every other chat): message `@userinfobot`
+   (private chat), or send any message to your bot and open
+   `https://api.telegram.org/bot<token>/getUpdates` in a browser — the id is
+   `message.chat.id` (negative for groups). Do this while the plugin is not
+   running: only one `getUpdates` consumer per token is allowed. Once
+   configured, `/start` in the bound chat echoes the id again.
 
 ### 2. Point OpenCode at the plugin
 
@@ -170,6 +184,7 @@ names, so secrets never sit in `opencode.jsonc`:
 export TELEGRAM_BOT_TOKEN="123456789:AA…"
 export TELEGRAM_CHAT_ID="123456789"        # negative number for group chats
 export TELEGRAM_LANGUAGE="en"              # optional: en, it, zh, or a tag like zh-CN
+export TELEGRAM_ALLOWED_USER_IDS="123456789"  # required for buttons in group chats (v1 fallback)
 ```
 
 (For a `systemd` unit or `docker compose` install, pass these environment
@@ -177,9 +192,10 @@ variables into the OpenCode process environment.)
 
 ### 4. Restart OpenCode
 
-- if `TELEGRAM_CHAT_ID` was unset, run `/start` in the bot chat — the reply
-  already contains your chat id inside a `<code>` block;
-- every future permission request arrives as a message you can answer by tap.
+- `/start` in the bound chat confirms the connection (the plugin refuses to
+  start without a chat id, so get it first, see step 1);
+- every future permission request arrives as a message you can answer by tap
+  (in a group chat only once `allowedUserIds` is set, see below).
 
 ## Configuration reference
 
@@ -190,7 +206,8 @@ All options live under `options.` of the plugin entry. Only `botToken` and
 | --- | --- | --- | --- |
 | `telegram.botToken` | string | — | Bot token; `"${VAR}"` expands from process env |
 | `telegram.chatId` | string | — | Destination chat (user id or negative group id) |
-| `telegram.allowedUserIds` | string[] | `[]` | Extra guard: only these Telegram user ids may tap buttons or run commands. Empty = anyone who can reach the bot — on a group chat, set this: otherwise any member can answer permissions or run `/stop` |
+| `telegram.allowedUserIds` | string[] | `[]` | Only these Telegram user ids may tap buttons or run commands (v1: `TELEGRAM_ALLOWED_USER_IDS`, comma/space separated). Empty in a private chat = the chat owner. **Empty in a group chat = fail closed**: messages are notify-only (no buttons) and commands, including `/stop`, are ignored, with a startup log line |
+| `telegram.allowAnyGroupMember` | boolean | `false` | Explicit opt-out of the group fail-closed rule: with an empty `allowedUserIds`, every group member can answer permissions (including *Always allow*) and run commands (v1: `TELEGRAM_ALLOW_ANY_GROUP_MEMBER=1`). Not recommended |
 | `language` | string | `"en"` | Notification language: `en`, `it`, `zh`. Tags such as `zh-CN`, `zh-Hans` or `it-IT` match by base language; unknown tags fall back to `en`; `cn` is accepted as a `zh` alias |
 | `events.permission` | boolean | `true` | Permission request notifications + buttons |
 | `events.question` | boolean | `true` | Question (`form.created`) notifications |
@@ -265,7 +282,7 @@ ignored — this is a notifier, not a chat relay.
 
 | Command | Effect |
 | --- | --- |
-| `/start` | Re-enables a silenced chat; echoes your chat id in a copy-block |
+| `/start` | Re-enables a silenced chat; echoes the bound chat's id in a copy-block |
 | `/status` | Running state, project root, which event groups are on, active ignore rules |
 | `/setup` | Copy-paste-ready `opencode.jsonc` snippet (with placeholders, never your token) |
 | `/stop` | Silence notifications in this chat until `/start` (persisted across restarts and shared by every instance of the same bot) |
@@ -334,15 +351,30 @@ One host can run several OpenCode instances (different roots, same bot token):
 
 ## Troubleshooting
 
-- **409 Conflict in the log** — another process (old activation or another app)
-  is polling the same token; the poller backs off automatically. Check you did
-  not reuse a token in `opencode-telegram-monitor` or another bot.
+- **`getUpdates 409 Conflict` in the log** (logged once per streak) — another
+  process (old activation or another app) is polling the same token; the poller
+  backs off automatically. Check you did not reuse a token in
+  `opencode-telegram-monitor` or another bot. If the line mentions a
+  **webhook**, the bot has a webhook set and `getUpdates` can never work: remove
+  it with the Bot API `deleteWebhook` method.
+- **No buttons in a group chat** — groups fail closed without
+  `telegram.allowedUserIds`; the log says `failing closed`. Add your user id.
+  If the group was silenced with `/stop` before 0.9.0, send `/start` once the
+  allowlist is set (commands are ignored while the group fails closed).
+- **Rate limits** — Telegram 429 `retry_after` is honoured in full. Tap
+  feedback (toasts, edits) uses its own lanes and never waits behind queued
+  notifications; tap feedback and command replies give up after 10–15 s, and a
+  completion/failure message that would wait more than a minute is dropped
+  (logged) instead of arriving late. `sendMessage` is never
+  retried after an ambiguous failure (timeout, reset, 5xx), so a flaky network
+  can lose one notification but never duplicates it.
 - **Nothing arrives** — verify the two env vars are visible *to the OpenCode
   process*, and that `options.telegram.botToken` is not a literal placeholder.
   Set `logFile` to a path and watch it while you drive OpenCode.
 - **Buttons say "outdated"** — the message predates the current activation
-  (buttons are routed through this instance's pending map). Answer in the
-  terminal as usual.
+  (buttons are routed through this instance's pending map). On OpenCode v2 the
+  pending request is re-announced with fresh buttons after a reload; otherwise
+  answer in the terminal as usual.
 - **Config error** — misconfiguration never crashes OpenCode: you get a clear
   `configuration error: …` line (stderr/`logFile`) and the plugin disables
   itself for that session.

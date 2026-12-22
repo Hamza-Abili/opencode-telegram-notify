@@ -34,6 +34,13 @@ configure yourself.
 - `telegram.allowedUserIds` (recommended when the bot could be reached by
   several people) additionally restricts who may tap buttons or run commands:
   taps and commands from other users are dropped before any state change.
+- Group chats (negative `chatId`) **fail closed** without `allowedUserIds`:
+  notifications are notify-only, and taps and commands (including `/stop`)
+  are ignored, so a random group member can never answer *Always allow*. The
+  only opt-out is the explicit `telegram.allowAnyGroupMember: true`.
+- The log file, the poller lock and the state file are created with mode
+  `0600` (directory `0700`) regardless of the process umask. Files that
+  already exist keep their mode.
 - Buttons embed only which earlier message they belong to: there is no
   `sessionID`/`requestID` in Telegram callback data, so a tap cannot target a
   permission the plugin never surfaced in your chat.

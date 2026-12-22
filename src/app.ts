@@ -29,7 +29,8 @@ function logConfigFailure(rawOptions: Record<string, unknown>, error: unknown): 
     try {
       fs.appendFileSync(
         logFile,
-        `${new Date().toISOString()} [opencode-telegram-notify] ${line}\n`
+        `${new Date().toISOString()} [opencode-telegram-notify] ${line}\n`,
+        { mode: 0o600 }
       );
     } catch {
       // ignore
@@ -80,6 +81,8 @@ function startConfigured(config: ReturnType<typeof loadConfig>, client: V2Client
     pendingForms: new Map(),
     permMsgs: new Map(),
     formMsgs: new Map(),
+    msgBodies: new Map(),
+    disposed: false,
     get silenced(): boolean {
       return silenced;
     },
@@ -128,6 +131,9 @@ function startConfigured(config: ReturnType<typeof loadConfig>, client: V2Client
 
   return {
     dispose(): void {
+      // First: a notification still awaiting sendMessage must not register a
+      // tap route to this (now dead) activation when it resolves.
+      ctx.disposed = true;
       controller.abort();
       router?.dispose();
       stopPoller();

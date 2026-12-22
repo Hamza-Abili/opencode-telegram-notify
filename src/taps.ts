@@ -112,6 +112,9 @@ export function rememberPermissionTap(
   messageId: number,
   entry: PendingPermission
 ): void {
+  // A send that resolves after the activation was disposed (plugin reload)
+  // must not leave a route to a dead host client.
+  if (ctx.disposed) return;
   ctx.pending.set(messageId, entry);
   trimMap(ctx.pending);
   const routes = permissionRoutes(ctx);
@@ -121,6 +124,7 @@ export function rememberPermissionTap(
 
 /** Register a question message this activation can answer. */
 export function rememberFormTap(ctx: AppContext, messageId: number, entry: PendingForm): void {
+  if (ctx.disposed) return;
   ctx.pendingForms.set(messageId, entry);
   trimMap(ctx.pendingForms);
   const routes = formRoutes(ctx);
@@ -136,14 +140,26 @@ export function rememberFormTap(ctx: AppContext, messageId: number, entry: Pendi
 export function permissionTap(ctx: AppContext, messageId: number): PermissionRoute | undefined {
   const local = ctx.pending.get(messageId);
   if (local) return { ctx, entry: local };
-  return permissionRoutes(ctx).get(messageId);
+  const routes = permissionRoutes(ctx);
+  const route = routes.get(messageId);
+  if (route?.ctx.disposed) {
+    routes.delete(messageId);
+    return undefined;
+  }
+  return route;
 }
 
 /** Find the activation that owns a pending question message. */
 export function formTap(ctx: AppContext, messageId: number): FormRoute | undefined {
   const local = ctx.pendingForms.get(messageId);
   if (local) return { ctx, entry: local };
-  return formRoutes(ctx).get(messageId);
+  const routes = formRoutes(ctx);
+  const route = routes.get(messageId);
+  if (route?.ctx.disposed) {
+    routes.delete(messageId);
+    return undefined;
+  }
+  return route;
 }
 
 /** Drop a settled/expired permission route from both views. */

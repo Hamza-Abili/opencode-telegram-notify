@@ -93,9 +93,9 @@ export function openPollerLock(dir: string, options: LockOptions = {}): PollerLo
 
   function claim(): boolean {
     try {
-      fs.mkdirSync(dir, { recursive: true });
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       const body: LockBody = { pid: process.pid, at: now(), token };
-      fs.writeFileSync(lockFile, JSON.stringify(body), { flag: "wx" });
+      fs.writeFileSync(lockFile, JSON.stringify(body), { flag: "wx", mode: 0o600 });
       ownerPid = process.pid;
       ownerToken = token;
       return true;
@@ -140,7 +140,7 @@ export function openPollerLock(dir: string, options: LockOptions = {}): PollerLo
 
   function writeBody(body: LockBody): void {
     const tmp = `${lockFile}.${process.pid}.${token}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(body));
+    fs.writeFileSync(tmp, JSON.stringify(body), { mode: 0o600 });
     fs.renameSync(tmp, lockFile);
   }
 

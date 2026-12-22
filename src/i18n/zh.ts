@@ -33,6 +33,8 @@ export const zh = {
   questionSkip: "⏹ 跳过",
   answeredInTerminal: "已在终端中回答",
   expiredOrStale: "已过期或已在其他地方回答",
+  answeredBy: "操作者：{who}",
+  optionFallback: "选项 {n}",
 
   // 终端回退提示
   answerInTerminal: "⌨️ 请在终端中回答 — 此问题类型不支持点击回答。",

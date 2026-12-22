@@ -13,9 +13,34 @@ export function escapeHtml(value: string): string {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+const segmenter =
+  typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+    : undefined;
+
+/**
+ * Largest cut index `<= limit` that does not split a grapheme (emoji, ZWJ
+ * sequences, combining marks) or, without Intl.Segmenter, a surrogate pair.
+ * A lone surrogate is invalid UTF-8 for Telegram.
+ */
+export function safeCut(value: string, limit: number): number {
+  if (limit >= value.length) return value.length;
+  if (limit <= 0) return 0;
+  if (segmenter) {
+    let cut = 0;
+    for (const { index, segment } of segmenter.segment(value)) {
+      if (index + segment.length > limit) break;
+      cut = index + segment.length;
+    }
+    return cut;
+  }
+  const code = value.charCodeAt(limit - 1);
+  return code >= 0xd800 && code <= 0xdbff ? limit - 1 : limit;
+}
+
 export function truncate(value: string, max: number): string {
   if (value.length <= max) return value;
-  return `${value.slice(0, Math.max(0, max - ELLIPSIS.length))}${ELLIPSIS}`;
+  return `${value.slice(0, safeCut(value, Math.max(0, max - ELLIPSIS.length)))}${ELLIPSIS}`;
 }
 
 /**
@@ -25,6 +50,20 @@ export function truncate(value: string, max: number): string {
  */
 export function truncateHtml(value: string, max: number): string {
   if (value.length <= max) return value;
+
+  // Grapheme end offsets, computed once per call (messages are a few KB).
+  const ends = new Map<number, number>();
+  if (segmenter) {
+    for (const { index, segment } of segmenter.segment(value)) {
+      ends.set(index, index + segment.length);
+    }
+  }
+  const graphemeEnd = (i: number): number => {
+    const end = ends.get(i);
+    if (end !== undefined) return end;
+    const code = value.charCodeAt(i);
+    return code >= 0xd800 && code <= 0xdbff && i + 1 < value.length ? i + 2 : i + 1;
+  };
 
   const build = (limit: number): string => {
     let out = "";
@@ -55,8 +94,12 @@ export function truncateHtml(value: string, max: number): string {
         i = end + 1;
         continue;
       }
-      out += value[i];
-      i++;
+      // Copy whole graphemes only: a cut inside a surrogate pair or an
+      // emoji sequence would send malformed text.
+      const next = graphemeEnd(i);
+      if (next > limit) break;
+      out += value.slice(i, next);
+      i = next;
     }
     out = `${out.trimEnd()}${ELLIPSIS}`;
     for (let j = open.length - 1; j >= 0; j--) out += `</${open[j]}>`;
@@ -115,7 +158,7 @@ export function formatPermission(
 export function formatQuestion(
   data: FormCreatedData,
   ctx: FormatContext,
-  mode: "plain" | "buttons" = "plain"
+  mode: "plain" | "buttons" | "closed" = "plain"
 ): string {
   const form = data.form;
   const head = header(t(ctx.language, "question"), ctx, form.sessionID);
@@ -124,7 +167,7 @@ export function formatQuestion(
   for (const field of fields.slice(0, 5)) {
     const options = (field.options ?? [])
       .slice(0, 5)
-      .map((o) => `  • ${escapeHtml(truncate(o.label ?? o.value, 60))}`)
+      .map((o, i) => `  • ${escapeHtml(truncate(optionLabel(o, i, ctx.language), 60))}`)
       .join("\n");
     const description =
       typeof field.description === "string" && field.description !== ""
@@ -141,11 +184,45 @@ export function formatQuestion(
     );
   }
   if (fields.length > 5) body.push(`<i>+${fields.length - 5}</i>`);
-  body.push("");
-  body.push(
-    mode === "buttons" ? t(ctx.language, "answerWithButtons") : t(ctx.language, "answerInTerminal")
-  );
+  if (mode !== "closed") {
+    body.push("");
+    body.push(
+      mode === "buttons"
+        ? t(ctx.language, "answerWithButtons")
+        : t(ctx.language, "answerInTerminal")
+    );
+  }
   return truncateHtml(body.join("\n"), ctx.maxBody);
+}
+
+/**
+ * Visible label of a choice: the label, then the machine value, then a
+ * numbered fallback. Telegram rejects an empty button text, which would lose
+ * the whole question message.
+ */
+export function optionLabel(
+  option: { label?: string; value?: string },
+  index: number,
+  language: Language
+): string {
+  const label = typeof option.label === "string" ? option.label.trim() : "";
+  if (label !== "") return option.label as string;
+  const value = typeof option.value === "string" ? option.value.trim() : "";
+  if (value !== "") return option.value as string;
+  return t(language, "optionFallback", { n: String(index + 1) });
+}
+
+/**
+ * Closed form of a request message: the original body (what was asked)
+ * followed by the outcome line, so the chat keeps an audit trail of what was
+ * allowed or answered, and by whom. The body is shortened first so the
+ * outcome line always survives `max`.
+ */
+export function withOutcome(body: string | undefined, outcomeHtml: string, max: number): string {
+  if (!body) return truncateHtml(outcomeHtml, max);
+  const room = max - outcomeHtml.length - 2;
+  if (room < 40) return truncateHtml(outcomeHtml, max);
+  return `${truncateHtml(body, room)}\n\n${outcomeHtml}`;
 }
 
 /** Task lifecycle notifications. */
